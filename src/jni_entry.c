@@ -1,6 +1,6 @@
 // language: C, target: Android arm64, NDK r25b
 // scansiona la memoria del processo cercando il magic Unity AF 1B B1 FA
-// e scrive il blocco trovato su file.
+// e scrive il blocco trovato su file. Protetto contro SIGBUS/SIGSEGV.
 
 #include <jni.h>
 #include <stdio.h>
@@ -12,6 +12,8 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <android/log.h>
+#include <setjmp.h>
+#include <signal.h>
 
 #define TAG "MemDump"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
@@ -20,9 +22,31 @@
 static const uint8_t MAGIC[4] = {0xAF, 0x1B, 0xB1, 0xFA};
 #define MAX_META_SIZE (64 * 1024 * 1024)
 
+static sigjmp_buf jump_buffer;
+static volatile sig_atomic_t in_scan = 0;
+
+static void segv_handler(int sig) {
+    if (in_scan) {
+        in_scan = 0;
+        siglongjmp(jump_buffer, 1);
+    }
+    // se non siamo in scan, lasciamo gestire al default (crash)
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 static void *dump_thread(void *arg) {
     (void)arg;
     LOGI("dump_thread start");
+
+    // Installa i gestori per SIGBUS e SIGSEGV
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = segv_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NODEFER;
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGSEGV, &sa, NULL);
 
     FILE *maps = fopen("/proc/self/maps", "r");
     if (!maps) { LOGE("fopen maps failed"); return NULL; }
@@ -39,16 +63,23 @@ static void *dump_thread(void *arg) {
         size_t len = end - start;
         if (len < 4 || len > MAX_META_SIZE) continue;
 
-        uint8_t *p = (uint8_t *)start;
-        for (size_t i = 0; i + 4 <= len; i++) {
-            if (p[i] == MAGIC[0] && p[i+1] == MAGIC[1] &&
-                p[i+2] == MAGIC[2] && p[i+3] == MAGIC[3]) {
-                found = p + i;
-                found_len = len - i;
-                LOGI("magic found at %p (region %lx-%lx, off %zu, avail %zu)",
-                     found, start, end, i, found_len);
-                break;
+        if (sigsetjmp(jump_buffer, 1) == 0) {
+            in_scan = 1;
+            uint8_t *p = (uint8_t *)start;
+            for (size_t i = 0; i + 4 <= len; i++) {
+                if (p[i] == MAGIC[0] && p[i+1] == MAGIC[1] &&
+                    p[i+2] == MAGIC[2] && p[i+3] == MAGIC[3]) {
+                    found = p + i;
+                    found_len = len - i;
+                    LOGI("magic found at %p (region %lx-%lx, off %zu, avail %zu)",
+                         found, start, end, i, found_len);
+                    in_scan = 0;
+                    break;
+                }
             }
+            in_scan = 0;
+        } else {
+            LOGI("skipped region %lx-%lx (SIGBUS/SIGSEGV)", start, end);
         }
         if (found) break;
     }
