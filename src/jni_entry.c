@@ -24,36 +24,32 @@ static void *dump_thread(void *arg) {
     if (!maps) { LOGE("fopen maps failed"); return NULL; }
 
     char line[512];
-    const char *needle = "UnityEngine"; // Cerchiamo una stringa tipica del metadata
+    const char *needle = "mscorlib"; // Stringa base di Unity/IL2CPP
     size_t needle_len = strlen(needle);
-    uint8_t *found = NULL;
-    size_t found_len = 0;
+    int found_count = 0;
 
     while (fgets(line, sizeof(line), maps)) {
         unsigned long start, end;
         char perms[8];
         if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) continue;
-        if (strncmp(perms, "rw-p", 4) != 0) continue;
+        if (perms[0] != 'r') continue; // Cerchiamo in tutte le regioni leggibili (r--)
         size_t len = end - start;
         if (len < needle_len || len > MAX_META_SIZE) continue;
 
         void *hit = memmem((void *)start, len, needle, needle_len);
         if (hit) {
-            found = (uint8_t *)hit;
-            // Per ora troviamo la stringa, non dumpiamo (potrebbe essere un falso positivo)
+            found_count++;
             LOGI("String '%s' found at %p (region %lx-%lx, offset %zu)",
-                 needle, found, start, end, (size_t)(found - (uint8_t *)start));
-            // Non facciamo break, così vediamo quante occorrenze ci sono
+                 needle, hit, start, end, (size_t)((uint8_t*)hit - (uint8_t *)start));
         }
     }
     fclose(maps);
 
-    if (!found) {
+    if (found_count == 0) {
         LOGE("String '%s' not found in memory", needle);
-        return NULL;
+    } else {
+        LOGI("Found %d occurrences of '%s'", found_count, needle);
     }
-
-    LOGI("Search completed");
     return NULL;
 }
 
