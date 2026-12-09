@@ -1,6 +1,4 @@
 // language: C, target: Android arm64, NDK r25b
-// scansiona la memoria usando process_vm_readv (sicuro) e cerca il magic Unity.
-
 #include <jni.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +9,6 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <android/log.h>
-#include <sys/uio.h>
 
 #define TAG "MemDump"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
@@ -35,38 +32,18 @@ static void *dump_thread(void *arg) {
         unsigned long start, end;
         char perms[8];
         if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) continue;
-        if (perms[0] != 'r') continue;
+        if (strncmp(perms, "rw-p", 4) != 0) continue; // Solo regioni RAM read-write private
         size_t len = end - start;
         if (len < 4 || len > MAX_META_SIZE) continue;
 
-        // Legge a blocchi usando process_vm_readv per evitare SIGBUS
-        uint8_t buffer[4096];
-        for (size_t offset = 0; offset + 4 <= len; offset += sizeof(buffer)) {
-            size_t chunk = len - offset;
-            if (chunk > sizeof(buffer)) chunk = sizeof(buffer);
-
-            struct iovec local = { .iov_base = buffer, .iov_len = chunk };
-            struct iovec remote = { .iov_base = (void *)(start + offset), .iov_len = chunk };
-            ssize_t nread = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-            
-            if (nread <= 0) {
-                // lettura fallita (pagina non mappata), salta questo blocco
-                continue;
-            }
-
-            for (size_t i = 0; i + 4 <= nread; i++) {
-                if (buffer[i] == MAGIC[0] && buffer[i+1] == MAGIC[1] &&
-                    buffer[i+2] == MAGIC[2] && buffer[i+3] == MAGIC[3]) {
-                    found = (uint8_t *)(start + offset + i);
-                    found_len = len - (offset + i);
-                    LOGI("magic found at %p (region %lx-%lx, off %zu, avail %zu)",
-                         found, start, end, offset + i, found_len);
-                    goto end_scan;
-                }
-            }
+        void *hit = memmem((void *)start, len, MAGIC, 4);
+        if (hit) {
+            found = (uint8_t *)hit;
+            found_len = len - (found - (uint8_t *)start);
+            LOGI("magic found at %p (region %lx-%lx, avail %zu)", found, start, end, found_len);
+            break;
         }
     }
-end_scan:
     fclose(maps);
 
     if (!found) { LOGE("magic not found in memory"); return NULL; }
